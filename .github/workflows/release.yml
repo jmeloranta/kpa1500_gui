@@ -66,12 +66,12 @@ jobs:
       - name: Setup MSYS2 & GTK4
         uses: msys2/setup-msys2@v2
         with:
-          msystem: MINGW64
+          msystem: UCRT64
           update: true
           install: >-
-            mingw-w64-x86_64-gcc
-            mingw-w64-x86_64-pkgconf
-            mingw-w64-x86_64-gtk4
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-gtk4
             make
             zip
 
@@ -82,11 +82,11 @@ jobs:
         run: |
           mkdir -p dist/kpa1500_gui-windows-x86_64
           cp kpa1500_gui.exe dist/kpa1500_gui-windows-x86_64/
-          # Bundle required MinGW/GTK4 runtime DLLs
-          ldd kpa1500_gui.exe | grep '/mingw64/bin' | awk '{print $3}' | xargs -I '{}' cp -v '{}' dist/kpa1500_gui-windows-x86_64/
+          # Bundle required UCRT64/GTK4 runtime DLLs
+          ldd kpa1500_gui.exe | grep '/ucrt64/bin' | awk '{print $3}' | xargs -I '{}' cp -v '{}' dist/kpa1500_gui-windows-x86_64/
           # Bundle GLib schemas required by GTK4
           mkdir -p dist/kpa1500_gui-windows-x86_64/share/glib-2.0/schemas
-          cp -r /mingw64/share/glib-2.0/schemas/* dist/kpa1500_gui-windows-x86_64/share/glib-2.0/schemas/
+          cp -r /ucrt64/share/glib-2.0/schemas/* dist/kpa1500_gui-windows-x86_64/share/glib-2.0/schemas/
           cd dist && zip -r ../kpa1500_gui-windows-x86_64.zip kpa1500_gui-windows-x86_64
 
       - name: Upload artifact
