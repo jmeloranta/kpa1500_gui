@@ -3,16 +3,28 @@
  *
  */
 
-#include <gtk/gtk.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>
+#include <ws2tcpip.h>
+typedef SOCKET sock_t;
+#define INVALID_SOCK INVALID_SOCKET
+#define close_sock(s) closesocket(s)
+#else
 #include <unistd.h>
 #include <arpa/inet.h>
 #include <netdb.h>
 #include <sys/socket.h>
-#include <sys/stat.h>
 #include <sys/time.h>
+typedef int sock_t;
+#define INVALID_SOCK (-1)
+#define close_sock(s) close(s)
+#endif
+
+#include <gtk/gtk.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include <errno.h>
 
 // Initial hostname (can be changed in the GUI - no need to edit)
@@ -28,7 +40,7 @@ enum {
 };
 
 typedef struct {
-    int sock;
+    sock_t sock;
     struct sockaddr_in amp_addr;
     char amp_host[256];
     int conn_state;
@@ -54,54 +66,42 @@ typedef struct {
     GtkWidget *entry;
 } ConnectDialogData;
 
-static void get_config_path(char *path, size_t size) {
+static char *get_config_path(void) {
 
-  const char *home = getenv("HOME");
-
-  if (home && home[0] != '\0')
-    snprintf(path, size, "%s/.config/kpa1500_ctrl.conf", home);
-  else
-    snprintf(path, size, "kpa1500_ctrl.conf");
+  const char *cfg = g_get_user_config_dir();
+  g_mkdir_with_parents(cfg, 0755);
+  return g_build_filename(cfg, "kpa1500_ctrl.conf", NULL);
 }
 
 static void save_last_host(const char *host) {
 
-  const char *home;
-  char path[512], dir[512];
-  FILE *fp;
-  
-  home = getenv("HOME");
-  if (home && home[0] != '\0') {
-    snprintf(dir, sizeof(dir), "%s/.config", home);
-    mkdir(dir, 0755);
-  }
-  
-  get_config_path(path, sizeof(path));
-  if ((fp = fopen(path, "W"))) {
+  char *path = get_config_path();
+  FILE *fp = fopen(path, "w");
+  if (fp) {
     fprintf(fp, "%s\n", host);
     fclose(fp);
   }
+  g_free(path);
 }
 
 static void load_last_host(char *host, size_t size) {
 
-  char path[512];
-  size_t len;
-  FILE *fp;
-  
-  get_config_path(path, sizeof(path));
-  if ((fp = fopen(path, "r"))) {
+  char *path = get_config_path();
+  FILE *fp = fopen(path, "r");
+  if (fp) {
     if (fgets(host, (int)size, fp) != NULL) {
-      len = strlen(host);
+      size_t len = strlen(host);
       while (len > 0 && (host[len - 1] == '\r' || host[len - 1] == '\n' || host[len - 1] == ' '))
-	host[--len] = '\0';
+        host[--len] = '\0';
       if (len > 0) {
-	fclose(fp);
-	return;
+        fclose(fp);
+        g_free(path);
+        return;
       }
     }
     fclose(fp);
   }
+  g_free(path);
   snprintf(host, size, "%s", DEFAULT_AMP_HOST);
 }
 
@@ -123,13 +123,21 @@ static const char* band_to_str(int band_num) {
   }
 }
 
-static void flush_udp_socket(int sock) {
+static void flush_udp_socket(sock_t sock) {
 
   char trash[BUF_SIZE];
   struct sockaddr_in src;
   socklen_t slen = sizeof(src);
 
+#ifdef _WIN32
+  u_long nonblock = 1;
+  ioctlsocket(sock, FIONBIO, &nonblock);
+  while (recvfrom(sock, trash, (int)sizeof(trash), 0, (struct sockaddr *)&src, &slen) > 0);
+  nonblock = 0;
+  ioctlsocket(sock, FIONBIO, &nonblock);
+#else
   while (recvfrom(sock, trash, sizeof(trash), MSG_DONTWAIT, (struct sockaddr *)&src, &slen) > 0);
+#endif
 }
 
 static int start_connect(AppWidgets *app, const char *host) {
@@ -169,16 +177,16 @@ static int start_connect(AppWidgets *app, const char *host) {
 static int kpa_query(AppWidgets *app, const char *cmd, char *resp) {
 
   socklen_t addr_len;
-  ssize_t len;
+  int len;
   
   if (app->conn_state == STATE_DISCONNECTED) return -1;
 
   flush_udp_socket(app->sock);
   
-  if (sendto(app->sock, cmd, strlen(cmd), 0, (struct sockaddr *)&app->amp_addr, sizeof(app->amp_addr)) < 0) return -1;
+  if (sendto(app->sock, cmd, (int)strlen(cmd), 0, (struct sockaddr *)&app->amp_addr, sizeof(app->amp_addr)) < 0) return -1;
 
   addr_len = sizeof(app->amp_addr);
-  len = recvfrom(app->sock, resp, BUF_SIZE - 1, 0, (struct sockaddr *)&app->amp_addr, &addr_len);
+  len = (int)recvfrom(app->sock, resp, BUF_SIZE - 1, 0, (struct sockaddr *)&app->amp_addr, &addr_len);
   if (len <= 0) {
     resp[0] = '\0';
     return -1;
@@ -187,19 +195,18 @@ static int kpa_query(AppWidgets *app, const char *cmd, char *resp) {
   
   while (len > 0 && (resp[len - 1] == '\r' || resp[len - 1] == '\n')) resp[--len] = '\0';
 
-  return (int)len;
+  return len;
 }
 
 static void kpa_send_set(AppWidgets *app, const char *cmd) {
 
   if (app->conn_state != STATE_CONNECTED) return;
   
-  //  printf("TX -> %s\n", cmd);
   fflush(stdout);
-  if (sendto(app->sock, cmd, strlen(cmd), 0, (struct sockaddr *)&app->amp_addr, sizeof(app->amp_addr)) < 0)
+  if (sendto(app->sock, cmd, (int)strlen(cmd), 0, (struct sockaddr *)&app->amp_addr, sizeof(app->amp_addr)) < 0)
     perror("sendto SET");
 
-  usleep(25000);
+  g_usleep(25000);
 }
 
 static void set_button_state(AppWidgets *app, int operate) {
@@ -354,54 +361,45 @@ static gboolean poll_amplifier(gpointer data) {
     }
     return G_SOURCE_CONTINUE;
   }
-  
   // 2. Poll Current Band
   int band = -1;
   if (kpa_query(app, "^BN;", resp) > 0 && sscanf(resp, "^BN%d;", &band) == 1) {
     snprintf(text, sizeof(text), "%s", band_to_str(band));
     gtk_label_set_text(GTK_LABEL(app->lbl_band), text);
   }
-  
   // 3. Poll Forward Power and SWR (^WS;)
   int fwd = 0, swr_x10 = 10;
   if (kpa_query(app, "^WS;", resp) > 0 && sscanf(resp, "^WS%4d%3d;", &fwd, &swr_x10) == 2) {
     snprintf(text, sizeof(text), "%d W", fwd);
     gtk_label_set_text(GTK_LABEL(app->lbl_fwd), text);
-    
     double frac = (double) fwd / 1500.0;
     if (frac > 1.0) frac = 1.0;
     gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(app->bar_fwd), frac);
-    
     if (swr_x10 < 10) swr_x10 = 10;
     snprintf(text, sizeof(text), "%.1f", swr_x10 / 10.0);
     gtk_label_set_text(GTK_LABEL(app->lbl_swr), text);
   }
-  
   // 4. Poll Reflected Power (^PWR;)
   int ref = 0;
   if (kpa_query(app, "^PWR;", resp) > 0 && sscanf(resp, "^PWR%d;", &ref) == 1) {
     snprintf(text, sizeof(text), "%d W", ref);
     gtk_label_set_text(GTK_LABEL(app->lbl_ref), text);
   }
-  
   // 5. Poll Amplifier Temperature (^TM;)
   int temp_c = 0;
   if (kpa_query(app, "^TM;", resp) > 0 && sscanf(resp, "^TM%d;", &temp_c) == 1) {
     snprintf(text, sizeof(text), "%d °C", temp_c);
     gtk_label_set_text(GTK_LABEL(app->lbl_temp), text);
   }
-  
   // 6. Poll Amplifier PA Current (^VI;) -> ^VIvvv iii; (iii = tenths of Amps)
   if (kpa_query(app, "^VI;", resp) > 0 && sscanf(resp, "^VI%3d %3d;", &volts_x10, &curr_x10) == 2) {
     snprintf(text, sizeof(text), "%d A", curr_x10);
     gtk_label_set_text(GTK_LABEL(app->lbl_curr), text);
   }
-  
   return G_SOURCE_CONTINUE;
 }
 
 static void load_css(void) {
-
   GtkCssProvider *provider = gtk_css_provider_new();
   const char *css =
     "button.btn-standby {"
@@ -441,7 +439,6 @@ static void load_css(void) {
     "  font-size: 0.82em;"
     "  opacity: 0.8;"
     "}";
-  
   gtk_css_provider_load_from_string(provider, css);
   gtk_style_context_add_provider_for_display(gdk_display_get_default(),
 					     GTK_STYLE_PROVIDER(provider),
@@ -451,129 +448,118 @@ static void load_css(void) {
 }
 
 static GtkWidget* make_metric_cell(const char *title, GtkWidget **val_label) {
-
   GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 1);
   GtkWidget *lbl_t = gtk_label_new(title);
-
   gtk_widget_add_css_class(lbl_t, "metric-title");
   gtk_widget_set_halign(lbl_t, GTK_ALIGN_START);
-  
   *val_label = gtk_label_new("---");
   gtk_widget_add_css_class(*val_label, "metric-val");
   gtk_widget_set_halign(*val_label, GTK_ALIGN_START);
-  
   gtk_box_append(GTK_BOX(box), lbl_t);
   gtk_box_append(GTK_BOX(box), *val_label);
-
   return box;
 }
 
 static void on_activate(GtkApplication *gtk_app, gpointer user_data) {
-
   AppWidgets *app = (AppWidgets *) user_data;
   GtkWidget *vbox, *top_row, *grid;
   char status[512];
-  
   load_css();
-
   app->win = gtk_application_window_new(gtk_app);
   gtk_window_set_title(GTK_WINDOW(app->win), "KPA1500");
   gtk_window_set_default_size(GTK_WINDOW(app->win), 250, 165);
   gtk_window_set_resizable(GTK_WINDOW(app->win), FALSE);
-  
   vbox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
   gtk_widget_set_margin_top(vbox, 8);
   gtk_widget_set_margin_bottom(vbox, 8);
   gtk_widget_set_margin_start(vbox, 8);
   gtk_widget_set_margin_end(vbox, 8);
   gtk_window_set_child(GTK_WINDOW(app->win), vbox);
-  
   // Top row: Connect button + Operate/Standby button side-by-side
   top_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
   gtk_box_append(GTK_BOX(vbox), top_row);
-  
   app->btn_connect = gtk_button_new_with_label("Connect");
   gtk_widget_add_css_class(app->btn_connect, "btn-compact");
   g_signal_connect(app->btn_connect, "clicked", G_CALLBACK(on_connect_clicked), app);
   gtk_box_append(GTK_BOX(top_row), app->btn_connect);
-  
   app->btn_mode = gtk_button_new_with_label("STANDBY");
   gtk_widget_set_hexpand(app->btn_mode, TRUE);
   gtk_widget_add_css_class(app->btn_mode, "btn-standby");
   g_signal_connect(app->btn_mode, "clicked", G_CALLBACK(on_mode_clicked), app);
   gtk_box_append(GTK_BOX(top_row), app->btn_mode);
-  
   // Compact 3x2 grid for telemetry readouts
   grid = gtk_grid_new();
   gtk_grid_set_row_spacing(GTK_GRID(grid), 4);
   gtk_grid_set_column_spacing(GTK_GRID(grid), 12);
   gtk_grid_set_column_homogeneous(GTK_GRID(grid), TRUE);
   gtk_box_append(GTK_BOX(vbox), grid);
-  
   gtk_grid_attach(GTK_GRID(grid), make_metric_cell("BAND", &app->lbl_band), 0, 0, 1, 1);
   gtk_grid_attach(GTK_GRID(grid), make_metric_cell("FWD",  &app->lbl_fwd),  1, 0, 1, 1);
   gtk_grid_attach(GTK_GRID(grid), make_metric_cell("REF",  &app->lbl_ref),  2, 0, 1, 1);
-  
   gtk_grid_attach(GTK_GRID(grid), make_metric_cell("SWR",  &app->lbl_swr),  0, 1, 1, 1);
   gtk_grid_attach(GTK_GRID(grid), make_metric_cell("TEMP", &app->lbl_temp), 1, 1, 1, 1);
   gtk_grid_attach(GTK_GRID(grid), make_metric_cell("CURR", &app->lbl_curr), 2, 1, 1, 1);
-  
   gtk_label_set_text(GTK_LABEL(app->lbl_fwd),  "0 W");
   gtk_label_set_text(GTK_LABEL(app->lbl_ref),  "0 W");
   gtk_label_set_text(GTK_LABEL(app->lbl_swr),  "1.0:1");
   gtk_label_set_text(GTK_LABEL(app->lbl_temp), "-- °C");
   gtk_label_set_text(GTK_LABEL(app->lbl_curr), "0 A");
-  
   // Thin forward power bar
   app->bar_fwd = gtk_progress_bar_new();
   gtk_box_append(GTK_BOX(vbox), app->bar_fwd);
-  
   // Compact bottom status line
   app->lbl_conn = gtk_label_new("Not Connected");
   gtk_widget_add_css_class(app->lbl_conn, "status-line");
   gtk_widget_set_halign(app->lbl_conn, GTK_ALIGN_START);
   gtk_label_set_ellipsize(GTK_LABEL(app->lbl_conn), PANGO_ELLIPSIZE_END);
   gtk_box_append(GTK_BOX(vbox), app->lbl_conn);
-  
   if (app->conn_state == STATE_CONNECTING) {
     snprintf(status, sizeof(status), "Connecting %s (5s)...", app->amp_host);
     gtk_label_set_text(GTK_LABEL(app->lbl_conn), status);
   }
-  
   g_timeout_add(250, poll_amplifier, app);
   gtk_window_present(GTK_WINDOW(app->win));
 }
 
 int main(int argc, char *argv[]) {
-
   GtkApplication *gtk_app;
   AppWidgets app = {0};
   char initial_host[256];
-  struct timeval tv = { .tv_sec = 0, .tv_usec = 200000 };
   int status;
-  
-  app.sock = socket(AF_INET, SOCK_DGRAM, 0);
-  if (app.sock < 0) {
-    perror("socket");
+#ifdef _WIN32
+  WSADATA wsa;
+  if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+    fprintf(stderr, "WSAStartup failed\n");
     return 1;
   }
-  
+#endif
+  app.sock = socket(AF_INET, SOCK_DGRAM, 0);
+  if (app.sock == INVALID_SOCK) {
+    perror("socket");
+#ifdef _WIN32
+    WSACleanup();
+#endif
+    return 1;
+  }
+#ifdef _WIN32
+  DWORD timeout_ms = 200;
+  setsockopt(app.sock, SOL_SOCKET, SO_RCVTIMEO, (const char *)&timeout_ms, sizeof(timeout_ms));
+#else
+  struct timeval tv = { .tv_sec = 0, .tv_usec = 200000 };
   setsockopt(app.sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-  
+#endif
   if (argc > 1 && argv[1][0] != '\0')
     snprintf(initial_host, sizeof(initial_host), "%s", argv[1]);
   else
     load_last_host(initial_host, sizeof(initial_host));
-
   start_connect(&app, initial_host);
-  
   gtk_app = gtk_application_new("org.hamradio.kpa1500", G_APPLICATION_DEFAULT_FLAGS);
   g_signal_connect(gtk_app, "activate", G_CALLBACK(on_activate), &app);
-  
   status = g_application_run(G_APPLICATION(gtk_app), 1, argv);
-  
   g_object_unref(gtk_app);
-  close(app.sock);
-
+  close_sock(app.sock);
+#ifdef _WIN32
+  WSACleanup();
+#endif
   return status;
 }
